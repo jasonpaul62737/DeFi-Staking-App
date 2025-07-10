@@ -7,8 +7,10 @@
 (define-constant ERR_POOL_EXISTS (err u105))
 (define-constant ERR_INSUFFICIENT_LIQUIDITY (err u106))
 (define-constant ERR_SLIPPAGE_TOO_HIGH (err u107))
+(define-constant ERR_NO_FARM_FOUND (err u108))
 
 (define-data-var total-staked uint u0)
+(define-data-var farm-counter uint u0)
 (define-data-var reward-rate uint u10)
 (define-data-var pool-counter uint u0)
 (define-data-var protocol-fee uint u30)
@@ -47,6 +49,26 @@
 (define-map pool-fees
   { pool-id: uint }
   { accumulated-fees-a: uint, accumulated-fees-b: uint }
+)
+
+(define-map yield-farms
+  { farm-id: uint }
+  {
+    pool-id: uint,
+    reward-per-block: uint,
+    total-staked-lp: uint,
+    last-reward-block: uint,
+    accumulated-reward-per-share: uint
+  }
+)
+
+(define-map farm-stakes
+  { user: principal, farm-id: uint }
+  {
+    lp-amount: uint,
+    reward-debt: uint,
+    entry-block: uint
+  }
 )
 
 (define-private (calculate-rewards (staker principal))
@@ -99,6 +121,47 @@
     (denominator (+ (* input-reserve u1000) input-with-fee))
   )
     (/ numerator denominator)
+  )
+)
+
+(define-private (update-farm-rewards (farm-id uint))
+  (let (
+    (farm-info (unwrap! (map-get? yield-farms { farm-id: farm-id }) (err u0)))
+    (current-block stacks-block-height)
+    (last-reward-block (get last-reward-block farm-info))
+    (blocks-elapsed (- current-block last-reward-block))
+    (reward-per-block (get reward-per-block farm-info))
+    (total-staked-lp (get total-staked-lp farm-info))
+    (total-rewards (* blocks-elapsed reward-per-block))
+    (reward-per-share-increase (if (> total-staked-lp u0) (/ (* total-rewards u1000000) total-staked-lp) u0))
+  )
+    (map-set yield-farms
+      { farm-id: farm-id }
+      {
+        pool-id: (get pool-id farm-info),
+        reward-per-block: reward-per-block,
+        total-staked-lp: total-staked-lp,
+        last-reward-block: current-block,
+        accumulated-reward-per-share: (+ (get accumulated-reward-per-share farm-info) reward-per-share-increase)
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-private (calculate-farm-rewards (user principal) (farm-id uint))
+  (let (
+    (farm-info (unwrap! (map-get? yield-farms { farm-id: farm-id }) u0))
+    (stake-info (unwrap! (map-get? farm-stakes { user: user, farm-id: farm-id }) u0))
+    (lp-amount (get lp-amount stake-info))
+    (reward-debt (get reward-debt stake-info))
+    (accumulated-reward-per-share (get accumulated-reward-per-share farm-info))
+    (pending-rewards (/ (* lp-amount accumulated-reward-per-share) u1000000))
+  )
+    (if (> pending-rewards reward-debt)
+      (- pending-rewards reward-debt)
+      u0
+    )
   )
 )
 
@@ -326,10 +389,159 @@
   )
 )
 
-;; (define-public (swap-b-for-a (pool-id uint) (amount-in uint) (min-amount-out uint))
-;;   (let (
-;;     (pool-info (unwrap! (map-get? liquidity-pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
-;;     (reserve-a (get token-a-reserve pool-info))
-;;     (reserve-b (get token-b-reserve pool-info))
-;;     (fee-rate (get fee-rate pool-info))
-;;     (amount-out (calculate-swap-output amount-in reserve-b reserve-a fee-rate))
+(define-public (create-yield-farm (pool-id uint) (reward-per-block uint))
+  (let (
+    (farm-id (+ (var-get farm-counter) u1))
+    (pool-info (unwrap! (map-get? liquidity-pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+  )
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_NOT_AUTHORIZED)
+    (asserts! (> reward-per-block u0) ERR_INVALID_AMOUNT)
+    (map-set yield-farms
+      { farm-id: farm-id }
+      {
+        pool-id: pool-id,
+        reward-per-block: reward-per-block,
+        total-staked-lp: u0,
+        last-reward-block: stacks-block-height,
+        accumulated-reward-per-share: u0
+      }
+    )
+    (var-set farm-counter farm-id)
+    (ok farm-id)
+  )
+)
+
+(define-public (stake-lp (farm-id uint) (lp-amount uint))
+  (let (
+    (farm-info (unwrap! (map-get? yield-farms { farm-id: farm-id }) ERR_NO_FARM_FOUND))
+    (pool-id (get pool-id farm-info))
+    (user-liquidity-info (unwrap! (map-get? user-liquidity { user: tx-sender, pool-id: pool-id }) ERR_INSUFFICIENT_LIQUIDITY))
+    (available-lp (get liquidity-tokens user-liquidity-info))
+    (existing-stake (map-get? farm-stakes { user: tx-sender, farm-id: farm-id }))
+  )
+    (asserts! (> lp-amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= available-lp lp-amount) ERR_INSUFFICIENT_LIQUIDITY)
+    (try! (update-farm-rewards farm-id))
+    (let (
+      (updated-farm-info (unwrap! (map-get? yield-farms { farm-id: farm-id }) ERR_NO_FARM_FOUND))
+      (accumulated-reward-per-share (get accumulated-reward-per-share updated-farm-info))
+      (new-reward-debt (/ (* lp-amount accumulated-reward-per-share) u1000000))
+    )
+      (match existing-stake
+        stake-data
+        (let (
+          (current-lp (get lp-amount stake-data))
+          (pending-rewards (calculate-farm-rewards tx-sender farm-id))
+        )
+          (map-set farm-stakes
+            { user: tx-sender, farm-id: farm-id }
+            {
+              lp-amount: (+ current-lp lp-amount),
+              reward-debt: (+ (get reward-debt stake-data) new-reward-debt pending-rewards),
+              entry-block: (get entry-block stake-data)
+            }
+          )
+          (mint-tokens tx-sender "FARM-RWD" pending-rewards)
+        )
+        (map-set farm-stakes
+          { user: tx-sender, farm-id: farm-id }
+          {
+            lp-amount: lp-amount,
+            reward-debt: new-reward-debt,
+            entry-block: stacks-block-height
+          }
+        )
+      )
+      (map-set user-liquidity
+        { user: tx-sender, pool-id: pool-id }
+        { liquidity-tokens: (- available-lp lp-amount) }
+      )
+      (map-set yield-farms
+        { farm-id: farm-id }
+        {
+          pool-id: pool-id,
+          reward-per-block: (get reward-per-block updated-farm-info),
+          total-staked-lp: (+ (get total-staked-lp updated-farm-info) lp-amount),
+          last-reward-block: (get last-reward-block updated-farm-info),
+          accumulated-reward-per-share: accumulated-reward-per-share
+        }
+      )
+      (ok lp-amount)
+    )
+  )
+)
+
+(define-public (unstake-lp (farm-id uint) (lp-amount uint))
+  (let (
+    (farm-info (unwrap! (map-get? yield-farms { farm-id: farm-id }) ERR_NO_FARM_FOUND))
+    (pool-id (get pool-id farm-info))
+    (stake-info (unwrap! (map-get? farm-stakes { user: tx-sender, farm-id: farm-id }) ERR_NO_FARM_FOUND))
+    (staked-lp (get lp-amount stake-info))
+    (current-user-lp (default-to u0 (get liquidity-tokens (map-get? user-liquidity { user: tx-sender, pool-id: pool-id }))))
+  )
+    (asserts! (> lp-amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= staked-lp lp-amount) ERR_INSUFFICIENT_LIQUIDITY)
+    (try! (update-farm-rewards farm-id))
+    (let (
+      (updated-farm-info (unwrap! (map-get? yield-farms { farm-id: farm-id }) ERR_NO_FARM_FOUND))
+      (pending-rewards (calculate-farm-rewards tx-sender farm-id))
+      (accumulated-reward-per-share (get accumulated-reward-per-share updated-farm-info))
+      (new-reward-debt (/ (* (- staked-lp lp-amount) accumulated-reward-per-share) u1000000))
+    )
+      (if (is-eq staked-lp lp-amount)
+        (map-delete farm-stakes { user: tx-sender, farm-id: farm-id })
+        (map-set farm-stakes
+          { user: tx-sender, farm-id: farm-id }
+          {
+            lp-amount: (- staked-lp lp-amount),
+            reward-debt: new-reward-debt,
+            entry-block: (get entry-block stake-info)
+          }
+        )
+      )
+      (map-set user-liquidity
+        { user: tx-sender, pool-id: pool-id }
+        { liquidity-tokens: (+ current-user-lp lp-amount) }
+      )
+      (map-set yield-farms
+        { farm-id: farm-id }
+        {
+          pool-id: pool-id,
+          reward-per-block: (get reward-per-block updated-farm-info),
+          total-staked-lp: (- (get total-staked-lp updated-farm-info) lp-amount),
+          last-reward-block: (get last-reward-block updated-farm-info),
+          accumulated-reward-per-share: accumulated-reward-per-share
+        }
+      )
+      (mint-tokens tx-sender "FARM-RWD" pending-rewards)
+      (ok lp-amount)
+    )
+  )
+)
+
+(define-public (harvest-farm-rewards (farm-id uint))
+  (let (
+    (stake-info (unwrap! (map-get? farm-stakes { user: tx-sender, farm-id: farm-id }) ERR_NO_FARM_FOUND))
+  )
+    (try! (update-farm-rewards farm-id))
+    (let (
+      (pending-rewards (calculate-farm-rewards tx-sender farm-id))
+      (farm-info (unwrap! (map-get? yield-farms { farm-id: farm-id }) ERR_NO_FARM_FOUND))
+      (accumulated-reward-per-share (get accumulated-reward-per-share farm-info))
+      (lp-amount (get lp-amount stake-info))
+      (new-reward-debt (/ (* lp-amount accumulated-reward-per-share) u1000000))
+    )
+      (asserts! (> pending-rewards u0) ERR_INVALID_AMOUNT)
+      (map-set farm-stakes
+        { user: tx-sender, farm-id: farm-id }
+        {
+          lp-amount: lp-amount,
+          reward-debt: new-reward-debt,
+          entry-block: (get entry-block stake-info)
+        }
+      )
+      (mint-tokens tx-sender "FARM-RWD" pending-rewards)
+      (ok pending-rewards)
+    )
+  )
+)
