@@ -8,8 +8,11 @@
 (define-constant ERR_INSUFFICIENT_LIQUIDITY (err u106))
 (define-constant ERR_SLIPPAGE_TOO_HIGH (err u107))
 (define-constant ERR_NO_FARM_FOUND (err u108))
+(define-constant ERR_FLASH_LOAN_NOT_REPAID (err u109))
+(define-constant ERR_INSUFFICIENT_POOL_BALANCE (err u110))
 
 (define-data-var total-staked uint u0)
+(define-data-var flash-loan-fee uint u9)
 (define-data-var farm-counter uint u0)
 (define-data-var reward-rate uint u10)
 (define-data-var pool-counter uint u0)
@@ -69,6 +72,11 @@
     reward-debt: uint,
     entry-block: uint
   }
+)
+
+(define-map flash-loan-balances
+  { user: principal, pool-id: uint, token: (string-ascii 10) }
+  { borrowed-amount: uint, fee-amount: uint }
 )
 
 (define-private (calculate-rewards (staker principal))
@@ -162,6 +170,47 @@
       (- pending-rewards reward-debt)
       u0
     )
+  )
+)
+
+(define-private (get-pool-balance (pool-id uint) (token (string-ascii 10)))
+  (let (
+    (pool-info (unwrap! (map-get? liquidity-pools { pool-id: pool-id }) u0))
+  )
+    (if (is-eq token "TOKEN-A")
+      (get token-a-reserve pool-info)
+      (get token-b-reserve pool-info)
+    )
+  )
+)
+
+(define-private (update-pool-balance (pool-id uint) (token (string-ascii 10)) (new-balance uint))
+  (let (
+    (pool-info (unwrap! (map-get? liquidity-pools { pool-id: pool-id }) (err u0)))
+  )
+    (if (is-eq token "TOKEN-A")
+      (map-set liquidity-pools
+        { pool-id: pool-id }
+        {
+          token-a-reserve: new-balance,
+          token-b-reserve: (get token-b-reserve pool-info),
+          total-liquidity: (get total-liquidity pool-info),
+          creator: (get creator pool-info),
+          fee-rate: (get fee-rate pool-info)
+        }
+      )
+      (map-set liquidity-pools
+        { pool-id: pool-id }
+        {
+          token-a-reserve: (get token-a-reserve pool-info),
+          token-b-reserve: new-balance,
+          total-liquidity: (get total-liquidity pool-info),
+          creator: (get creator pool-info),
+          fee-rate: (get fee-rate pool-info)
+        }
+      )
+    )
+    (ok true)
   )
 )
 
@@ -544,4 +593,67 @@
       (ok pending-rewards)
     )
   )
+)
+
+(define-public (flash-loan (pool-id uint) (token (string-ascii 10)) (amount uint))
+  (let (
+    (pool-balance (get-pool-balance pool-id token))
+    (fee-amount (/ (* amount (var-get flash-loan-fee)) u1000))
+    (loan-key { user: tx-sender, pool-id: pool-id, token: token })
+  )
+    (asserts! (> amount u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= pool-balance amount) ERR_INSUFFICIENT_POOL_BALANCE)
+    (asserts! (is-none (map-get? flash-loan-balances loan-key)) ERR_FLASH_LOAN_NOT_REPAID)
+    (map-set flash-loan-balances
+      loan-key
+      { borrowed-amount: amount, fee-amount: fee-amount }
+    )
+    (try! (update-pool-balance pool-id token (- pool-balance amount)))
+    (mint-tokens tx-sender token amount)
+    (ok amount)
+  )
+)
+
+(define-public (repay-flash-loan (pool-id uint) (token (string-ascii 10)))
+  (let (
+    (loan-key { user: tx-sender, pool-id: pool-id, token: token })
+    (loan-info (unwrap! (map-get? flash-loan-balances loan-key) ERR_FLASH_LOAN_NOT_REPAID))
+    (borrowed-amount (get borrowed-amount loan-info))
+    (fee-amount (get fee-amount loan-info))
+    (total-repay (+ borrowed-amount fee-amount))
+    (current-pool-balance (get-pool-balance pool-id token))
+  )
+    (try! (burn-tokens tx-sender token total-repay))
+    (try! (update-pool-balance pool-id token (+ current-pool-balance borrowed-amount)))
+    (map-delete flash-loan-balances loan-key)
+    (let (
+      (current-fees (unwrap! (map-get? pool-fees { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+    )
+      (if (is-eq token "TOKEN-A")
+        (map-set pool-fees
+          { pool-id: pool-id }
+          {
+            accumulated-fees-a: (+ (get accumulated-fees-a current-fees) fee-amount),
+            accumulated-fees-b: (get accumulated-fees-b current-fees)
+          }
+        )
+        (map-set pool-fees
+          { pool-id: pool-id }
+          {
+            accumulated-fees-a: (get accumulated-fees-a current-fees),
+            accumulated-fees-b: (+ (get accumulated-fees-b current-fees) fee-amount)
+          }
+        )
+      )
+    )
+    (ok total-repay)
+  )
+)
+
+(define-read-only (get-flash-loan-info (user principal) (pool-id uint) (token (string-ascii 10)))
+  (map-get? flash-loan-balances { user: user, pool-id: pool-id, token: token })
+)
+
+(define-read-only (get-available-flash-loan (pool-id uint) (token (string-ascii 10)))
+  (get-pool-balance pool-id token)
 )
