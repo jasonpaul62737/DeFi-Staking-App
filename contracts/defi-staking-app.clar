@@ -10,8 +10,15 @@
 (define-constant ERR_NO_FARM_FOUND (err u108))
 (define-constant ERR_FLASH_LOAN_NOT_REPAID (err u109))
 (define-constant ERR_INSUFFICIENT_POOL_BALANCE (err u110))
+(define-constant ERR_PROPOSAL_NOT_FOUND (err u111))
+(define-constant ERR_ALREADY_VOTED (err u112))
+(define-constant ERR_VOTING_ENDED (err u113))
+(define-constant ERR_PROPOSAL_NOT_PASSED (err u114))
+(define-constant ERR_PROPOSAL_ALREADY_EXECUTED (err u115))
 
 (define-data-var total-staked uint u0)
+(define-data-var proposal-counter uint u0)
+(define-data-var voting-period uint u1008)
 (define-data-var flash-loan-fee uint u9)
 (define-data-var farm-counter uint u0)
 (define-data-var reward-rate uint u10)
@@ -77,6 +84,27 @@
 (define-map flash-loan-balances
   { user: principal, pool-id: uint, token: (string-ascii 10) }
   { borrowed-amount: uint, fee-amount: uint }
+)
+
+(define-map governance-proposals
+  { proposal-id: uint }
+  {
+    title: (string-ascii 50),
+    description: (string-ascii 200),
+    proposer: principal,
+    parameter: (string-ascii 20),
+    new-value: uint,
+    votes-for: uint,
+    votes-against: uint,
+    start-block: uint,
+    end-block: uint,
+    executed: bool
+  }
+)
+
+(define-map proposal-votes
+  { proposal-id: uint, voter: principal }
+  { vote: bool, voting-power: uint }
 )
 
 (define-private (calculate-rewards (staker principal))
@@ -169,6 +197,30 @@
     (if (> pending-rewards reward-debt)
       (- pending-rewards reward-debt)
       u0
+    )
+  )
+)
+
+(define-private (get-voting-power (voter principal))
+  (let (
+    (stake-info (map-get? stakes { staker: voter }))
+  )
+    (match stake-info
+      stake-data (get amount stake-data)
+      u0
+    )
+  )
+)
+
+(define-private (execute-parameter-change (parameter (string-ascii 20)) (new-value uint))
+  (if (is-eq parameter "reward-rate")
+    (begin (var-set reward-rate new-value) (ok true))
+    (if (is-eq parameter "flash-loan-fee")
+      (begin (var-set flash-loan-fee new-value) (ok true))
+      (if (is-eq parameter "voting-period")
+        (begin (var-set voting-period new-value) (ok true))
+        (err u0)
+      )
     )
   )
 )
@@ -656,4 +708,143 @@
 
 (define-read-only (get-available-flash-loan (pool-id uint) (token (string-ascii 10)))
   (get-pool-balance pool-id token)
+)
+
+(define-public (create-proposal (title (string-ascii 50)) (description (string-ascii 200)) (parameter (string-ascii 20)) (new-value uint))
+  (let (
+    (proposal-id (+ (var-get proposal-counter) u1))
+    (voter-power (get-voting-power tx-sender))
+    (start-block stacks-block-height)
+    (end-block (+ start-block (var-get voting-period)))
+  )
+    (asserts! (> voter-power u0) ERR_NOT_AUTHORIZED)
+    (map-set governance-proposals
+      { proposal-id: proposal-id }
+      {
+        title: title,
+        description: description,
+        proposer: tx-sender,
+        parameter: parameter,
+        new-value: new-value,
+        votes-for: u0,
+        votes-against: u0,
+        start-block: start-block,
+        end-block: end-block,
+        executed: false
+      }
+    )
+    (var-set proposal-counter proposal-id)
+    (ok proposal-id)
+  )
+)
+
+(define-public (vote-on-proposal (proposal-id uint) (support bool))
+  (let (
+    (proposal (unwrap! (map-get? governance-proposals { proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND))
+    (voter-power (get-voting-power tx-sender))
+    (vote-key { proposal-id: proposal-id, voter: tx-sender })
+    (current-block stacks-block-height)
+  )
+    (asserts! (> voter-power u0) ERR_NOT_AUTHORIZED)
+    (asserts! (is-none (map-get? proposal-votes vote-key)) ERR_ALREADY_VOTED)
+    (asserts! (< current-block (get end-block proposal)) ERR_VOTING_ENDED)
+    (map-set proposal-votes
+      vote-key
+      { vote: support, voting-power: voter-power }
+    )
+    (if support
+      (map-set governance-proposals
+        { proposal-id: proposal-id }
+        {
+          title: (get title proposal),
+          description: (get description proposal),
+          proposer: (get proposer proposal),
+          parameter: (get parameter proposal),
+          new-value: (get new-value proposal),
+          votes-for: (+ (get votes-for proposal) voter-power),
+          votes-against: (get votes-against proposal),
+          start-block: (get start-block proposal),
+          end-block: (get end-block proposal),
+          executed: (get executed proposal)
+        }
+      )
+      (map-set governance-proposals
+        { proposal-id: proposal-id }
+        {
+          title: (get title proposal),
+          description: (get description proposal),
+          proposer: (get proposer proposal),
+          parameter: (get parameter proposal),
+          new-value: (get new-value proposal),
+          votes-for: (get votes-for proposal),
+          votes-against: (+ (get votes-against proposal) voter-power),
+          start-block: (get start-block proposal),
+          end-block: (get end-block proposal),
+          executed: (get executed proposal)
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (execute-proposal (proposal-id uint))
+  (let (
+    (proposal (unwrap! (map-get? governance-proposals { proposal-id: proposal-id }) ERR_PROPOSAL_NOT_FOUND))
+    (current-block stacks-block-height)
+    (votes-for (get votes-for proposal))
+    (votes-against (get votes-against proposal))
+    (total-votes (+ votes-for votes-against))
+  )
+    (asserts! (>= current-block (get end-block proposal)) ERR_VOTING_ENDED)
+    (asserts! (not (get executed proposal)) ERR_PROPOSAL_ALREADY_EXECUTED)
+    (asserts! (> total-votes u0) ERR_PROPOSAL_NOT_PASSED)
+    (asserts! (> votes-for votes-against) ERR_PROPOSAL_NOT_PASSED)
+    (try! (execute-parameter-change (get parameter proposal) (get new-value proposal)))
+    (map-set governance-proposals
+      { proposal-id: proposal-id }
+      {
+        title: (get title proposal),
+        description: (get description proposal),
+        proposer: (get proposer proposal),
+        parameter: (get parameter proposal),
+        new-value: (get new-value proposal),
+        votes-for: votes-for,
+        votes-against: votes-against,
+        start-block: (get start-block proposal),
+        end-block: (get end-block proposal),
+        executed: true
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-proposal (proposal-id uint))
+  (map-get? governance-proposals { proposal-id: proposal-id })
+)
+
+(define-read-only (get-vote (proposal-id uint) (voter principal))
+  (map-get? proposal-votes { proposal-id: proposal-id, voter: voter })
+)
+
+(define-read-only (get-proposal-status (proposal-id uint))
+  (let (
+    (proposal (unwrap! (map-get? governance-proposals { proposal-id: proposal-id }) (err u0)))
+    (current-block stacks-block-height)
+    (votes-for (get votes-for proposal))
+    (votes-against (get votes-against proposal))
+    (end-block (get end-block proposal))
+  )
+    (ok {
+      proposal-id: proposal-id,
+      votes-for: votes-for,
+      votes-against: votes-against,
+      total-votes: (+ votes-for votes-against),
+      is-active: (< current-block end-block),
+      is-passed: (> votes-for votes-against),
+      executed: (get executed proposal),
+      blocks-remaining: (if (< current-block end-block) (- end-block current-block) u0)
+    })
+  )
 )
