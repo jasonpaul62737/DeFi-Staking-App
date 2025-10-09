@@ -15,8 +15,11 @@
 (define-constant ERR_VOTING_ENDED (err u113))
 (define-constant ERR_PROPOSAL_NOT_PASSED (err u114))
 (define-constant ERR_PROPOSAL_ALREADY_EXECUTED (err u115))
+(define-constant ERR_INVALID_REFERRER (err u116))
+(define-constant ERR_ALREADY_REFERRED (err u117))
 
 (define-data-var total-staked uint u0)
+(define-data-var referral-reward-rate uint u50)
 (define-data-var proposal-counter uint u0)
 (define-data-var voting-period uint u1008)
 (define-data-var flash-loan-fee uint u9)
@@ -105,6 +108,16 @@
 (define-map proposal-votes
   { proposal-id: uint, voter: principal }
   { vote: bool, voting-power: uint }
+)
+
+(define-map referrals
+  { referee: principal }
+  { referrer: principal, joined-block: uint }
+)
+
+(define-map referral-earnings
+  { referrer: principal }
+  { total-earned: uint, total-referrals: uint }
 )
 
 (define-private (calculate-rewards (staker principal))
@@ -219,8 +232,40 @@
       (begin (var-set flash-loan-fee new-value) (ok true))
       (if (is-eq parameter "voting-period")
         (begin (var-set voting-period new-value) (ok true))
-        (err u0)
+        (if (is-eq parameter "referral-reward-rate")
+          (begin (var-set referral-reward-rate new-value) (ok true))
+          (err u0)
+        )
       )
+    )
+  )
+)
+
+(define-private (distribute-referral-reward (referee principal) (reward-amount uint))
+  (let (
+    (referral-info (map-get? referrals { referee: referee }))
+  )
+    (match referral-info
+      ref-data
+      (begin
+        (let (
+          (referrer (get referrer ref-data))
+          (referral-bonus (/ (* reward-amount (var-get referral-reward-rate)) u1000))
+          (current-earnings (default-to { total-earned: u0, total-referrals: u0 } 
+                            (map-get? referral-earnings { referrer: referrer })))
+        )
+          (map-set referral-earnings
+            { referrer: referrer }
+            {
+              total-earned: (+ (get total-earned current-earnings) referral-bonus),
+              total-referrals: (get total-referrals current-earnings)
+            }
+          )
+          (mint-tokens referrer "REFERRAL" referral-bonus)
+        )
+        true
+      )
+      true
     )
   )
 )
@@ -355,6 +400,7 @@
         last-claim-block: stacks-block-height
       }
     )
+    (distribute-referral-reward tx-sender total-rewards)
     (mint-tokens tx-sender "REWARD" total-rewards)
     (ok total-rewards)
   )
@@ -845,6 +891,57 @@
       is-passed: (> votes-for votes-against),
       executed: (get executed proposal),
       blocks-remaining: (if (< current-block end-block) (- end-block current-block) u0)
+    })
+  )
+)
+
+(define-public (register-with-referral (referrer principal))
+  (let (
+    (existing-referral (map-get? referrals { referee: tx-sender }))
+    (referrer-stake (map-get? stakes { staker: referrer }))
+  )
+    (asserts! (is-none existing-referral) ERR_ALREADY_REFERRED)
+    (asserts! (not (is-eq referrer tx-sender)) ERR_INVALID_REFERRER)
+    (asserts! (is-some referrer-stake) ERR_INVALID_REFERRER)
+    (map-set referrals
+      { referee: tx-sender }
+      { referrer: referrer, joined-block: stacks-block-height }
+    )
+    (let (
+      (current-earnings (default-to { total-earned: u0, total-referrals: u0 } 
+                        (map-get? referral-earnings { referrer: referrer })))
+    )
+      (map-set referral-earnings
+        { referrer: referrer }
+        {
+          total-earned: (get total-earned current-earnings),
+          total-referrals: (+ (get total-referrals current-earnings) u1)
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-referral-info (user principal))
+  (map-get? referrals { referee: user })
+)
+
+(define-read-only (get-referrer-earnings (referrer principal))
+  (map-get? referral-earnings { referrer: referrer })
+)
+
+(define-read-only (get-referral-stats (user principal))
+  (let (
+    (as-referee (map-get? referrals { referee: user }))
+    (as-referrer (default-to { total-earned: u0, total-referrals: u0 } 
+                  (map-get? referral-earnings { referrer: user })))
+  )
+    (ok {
+      has-referrer: (is-some as-referee),
+      referrals-count: (get total-referrals as-referrer),
+      total-earned: (get total-earned as-referrer),
+      referral-rate: (var-get referral-reward-rate)
     })
   )
 )
