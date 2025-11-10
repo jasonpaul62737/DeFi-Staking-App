@@ -945,3 +945,45 @@
     })
   )
 )
+
+(define-public (claim-pool-fees (pool-id uint))
+  (let (
+    (pool-info (unwrap! (map-get? liquidity-pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+    (fees-info (unwrap! (map-get? pool-fees { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+    (creator (get creator pool-info))
+    (reserve-a (get token-a-reserve pool-info))
+    (reserve-b (get token-b-reserve pool-info))
+    (fee-a (get accumulated-fees-a fees-info))
+    (fee-b (get accumulated-fees-b fees-info))
+    (total-fees (+ fee-a fee-b))
+    (protocol-rate (var-get protocol-fee))
+    (protocol-share-a (/ (* fee-a protocol-rate) u1000))
+    (protocol-share-b (/ (* fee-b protocol-rate) u1000))
+    (creator-share-a (- fee-a protocol-share-a))
+    (creator-share-b (- fee-b protocol-share-b))
+  )
+    (asserts! (is-eq tx-sender creator) ERR_NOT_AUTHORIZED)
+    (asserts! (> total-fees u0) ERR_INVALID_AMOUNT)
+    (asserts! (>= reserve-a fee-a) ERR_INSUFFICIENT_POOL_BALANCE)
+    (asserts! (>= reserve-b fee-b) ERR_INSUFFICIENT_POOL_BALANCE)
+    (map-set pool-fees
+      { pool-id: pool-id }
+      { accumulated-fees-a: u0, accumulated-fees-b: u0 }
+    )
+    (map-set liquidity-pools
+      { pool-id: pool-id }
+      {
+        token-a-reserve: (- reserve-a fee-a),
+        token-b-reserve: (- reserve-b fee-b),
+        total-liquidity: (get total-liquidity pool-info),
+        creator: creator,
+        fee-rate: (get fee-rate pool-info)
+      }
+    )
+    (mint-tokens tx-sender "TOKEN-A" creator-share-a)
+    (mint-tokens tx-sender "TOKEN-B" creator-share-b)
+    (mint-tokens CONTRACT_OWNER "TOKEN-A" protocol-share-a)
+    (mint-tokens CONTRACT_OWNER "TOKEN-B" protocol-share-b)
+    (ok { creator-a: creator-share-a, creator-b: creator-share-b, protocol-a: protocol-share-a, protocol-b: protocol-share-b })
+  )
+)
